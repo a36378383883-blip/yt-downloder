@@ -1,34 +1,90 @@
-name: Download YouTube Video
+name: Download YouTube Video (Resilient)
 
 on:
   workflow_dispatch:
     inputs:
       video_url:
-        description: 'YouTube video URL paste karein'
+        description: 'YouTube video URL'
         required: true
         type: string
+      cookies_b64:
+        description: 'Optional base64 cookies.txt (leave blank if not needed)'
+        required: false
+        type: string
+        default: ''
 
 jobs:
   download:
     runs-on: ubuntu-latest
     steps:
-      - name: Install yt-dlp and ffmpeg
+      - name: Install dependencies
         run: |
+          set -e
           sudo apt-get update -y
           sudo apt-get install -y ffmpeg python3-pip
-          pip install -U yt-dlp
+          python3 -m pip install -U --break-system-packages yt-dlp deno || python3 -m pip install -U yt-dlp
 
-      - name: Download best MP4
+      - name: Decode optional cookies
+        if: inputs.cookies_b64 != ''
+        run: |
+          echo "${{ inputs.cookies_b64 }}" | base64 -d > cookies.txt
+          chmod 600 cookies.txt
+
+      - name: Download with multi-client fallback
+        id: dl
         run: |
           mkdir -p output
-          yt-dlp -f "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b" \
-            --merge-output-format mp4 \
-            -o "output/%(title)s.%(ext)s" \
-            "${{ inputs.video_url }}"
+          COOKIE_ARGS=""
+          if [ -f cookies.txt ]; then
+            COOKIE_ARGS="--cookies cookies.txt"
+          fi
+
+          CLIENTS=("android" "tv_embedded" "web_safari" "ios" "default")
+          SUCCESS=0
+
+          for client in "${CLIENTS[@]}"; do
+            echo "=== Trying client: $client ==="
+            if [ "$client" = "default" ]; then
+              CLIENT_ARG=""
+            else
+              CLIENT_ARG="--extractor-args youtube:player_client=$client"
+            fi
+
+            if yt-dlp $COOKIE_ARGS $CLIENT_ARG \
+              --retries 5 --fragment-retries 5 --retry-sleep 3 \
+              --no-check-certificates \
+              -f "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b" \
+              --merge-output-format mp4 \
+              -o "output/%(title).80s.%(ext)s" \
+              "${{ inputs.video_url }}"; then
+              SUCCESS=1
+              break
+            fi
+          done
+
+          if [ "$SUCCESS" -ne 1 ]; then
+            echo "::error::Sabhi clients fail ho gaye (aksar GitHub IP bot-block ya sign-in demand ki wajah se)."
+            exit 1
+          fi
+
+      - name: Normalize container for Gallery
+        run: |
+          for f in output/*; do
+            [ -e "$f" ] || continue
+            if [[ "$f" != *.mp4 ]]; then
+              ffmpeg -y -i "$f" -c:v copy -c:a aac "${f%.*}.mp4" && rm -f "$f"
+            fi
+          done
+          ls -lh output/
+
+      - name: Cleanup cookies
+        if: always()
+        run: rm -f cookies.txt
 
       - name: Upload video artifact
         uses: actions/upload-artifact@v4
         with:
           name: youtube-video
           path: output/*.mp4
+          if-no-files-found: error
           
